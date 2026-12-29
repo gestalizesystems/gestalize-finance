@@ -18,6 +18,27 @@ export function whatsappEnabled() {
   return Boolean(BASE_URL && INSTANCE && API_KEY);
 }
 
+/**
+ * Estado da sessão do WhatsApp na Evolution.
+ * true = conectado ("open"), false = desconectado (precisa ler o QR Code de novo),
+ * null = não deu para saber (Evolution fora do ar / não configurada).
+ */
+export async function whatsappConnected(): Promise<boolean | null> {
+  if (!whatsappEnabled()) return null;
+  try {
+    const res = await fetch(`${BASE_URL}/instance/connectionState/${INSTANCE}`, {
+      headers: { apikey: API_KEY as string },
+      cache: "no-store",
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { instance?: { state?: string } };
+    return data.instance?.state === "open";
+  } catch {
+    return null;
+  }
+}
+
 // Normaliza p/ DDI+DDD+numero, só dígitos (ex: 5511999999999).
 function normalizePhone(raw?: string | null): string | null {
   let d = onlyDigits(raw ?? "");

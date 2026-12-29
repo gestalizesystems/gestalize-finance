@@ -9,10 +9,9 @@ import { sendWhatsApp, renderInvoiceWhatsApp } from "@/lib/whatsapp";
 import { setSettings, SETTING_KEYS } from "@/lib/settings";
 import { toNumber } from "@/lib/utils";
 import {
-  generateDueInvoices,
-  sendDueDateReminders,
-  markOverdueInvoices,
+  runBillingEngine,
   registerPayment,
+  clearPendingChannel,
 } from "@/lib/billing";
 import type { BillingCycle, CostCategory, ProductType, InvoiceType } from "@prisma/client";
 
@@ -250,7 +249,8 @@ export async function sendInvoiceEmail(formData: FormData) {
     dueDate: invoice.dueDate,
     paymentLink: invoice.paymentLink,
   });
-  await sendEmail({ to: invoice.client.email, subject, html });
+  const res = await sendEmail({ to: invoice.client.email, subject, html });
+  if (res.ok) await clearPendingChannel(invoice.id, "email");
   revalidatePath("/cobrancas");
 }
 
@@ -270,7 +270,8 @@ export async function sendInvoiceWhatsApp(formData: FormData) {
     dueDate: invoice.dueDate,
     paymentLink: invoice.paymentLink,
   });
-  await sendWhatsApp({ phone: invoice.client.phone, message });
+  const res = await sendWhatsApp({ phone: invoice.client.phone, message });
+  if (res.ok) await clearPendingChannel(invoice.id, "whatsapp");
   revalidatePath("/cobrancas");
 }
 
@@ -324,9 +325,7 @@ export async function saveCompanySettings(formData: FormData) {
 
 // Executa o motor de cobrança manualmente (também roda no cron).
 export async function runBilling() {
-  await generateDueInvoices(3); // gera com 3 dias de antecedência
-  await sendDueDateReminders(); // lembrete no dia do vencimento
-  await markOverdueInvoices();
+  await runBillingEngine();
   revalidatePath("/cobrancas");
   revalidatePath("/");
 }

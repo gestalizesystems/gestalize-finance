@@ -60,7 +60,10 @@ export default async function DashboardPage({
         </div>
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           <MonthFilter months={monthsWithData} allLabel="Mês atual" />
-          <NotificationsBell items={notifications} count={pending + overdue} />
+          <NotificationsBell
+            items={notifications}
+            count={pending + overdue + notifications.filter((n) => n.type === "alert").length}
+          />
           <Link href="/cobrancas" className="btn-primary">
             <Plus className="h-4 w-4" />
             Nova Cobrança

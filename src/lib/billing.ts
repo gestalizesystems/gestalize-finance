@@ -8,9 +8,78 @@
 import { prisma } from "./prisma";
 import { createCharge } from "./asaas";
 import { sendEmail, renderInvoiceEmail } from "./email";
-import { sendWhatsApp, renderInvoiceWhatsApp } from "./whatsapp";
+import {
+  sendWhatsApp,
+  renderInvoiceWhatsApp,
+  whatsappEnabled,
+  whatsappConnected,
+} from "./whatsapp";
 import { toNumber } from "./utils";
 import type { BillingCycle } from "@prisma/client";
+
+export type Channel = "email" | "whatsapp";
+const ALL_CHANNELS: Channel[] = ["email", "whatsapp"];
+
+type DeliveryTarget = {
+  clientName: string;
+  email: string | null;
+  phone: string | null;
+  description: string;
+  amount: unknown;
+  dueDate: Date;
+  paymentLink: string | null;
+};
+
+/**
+ * Envia a cobrança pelos canais pedidos e devolve os canais que FALHARAM
+ * (para guardar em `pendingChannels` e tentar de novo no próximo cron).
+ * Canal sem destino (cliente sem e-mail/telefone) ou não configurado conta
+ * como "nada a fazer", não como falha.
+ * `waUp === false` = WhatsApp sabidamente desconectado: nem tenta, já marca falha.
+ */
+async function deliver(
+  t: DeliveryTarget,
+  channels: readonly string[],
+  waUp: boolean | null,
+): Promise<Channel[]> {
+  const failed: Channel[] = [];
+  const data = {
+    clientName: t.clientName,
+    description: t.description,
+    amount: t.amount,
+    dueDate: t.dueDate,
+    paymentLink: t.paymentLink,
+  };
+
+  if (channels.includes("email") && t.email) {
+    try {
+      const { subject, html } = await renderInvoiceEmail(data);
+      await sendEmail({ to: t.email, subject, html });
+    } catch (err) {
+      console.error(`Falha ao enviar e-mail de cobrança (${t.clientName}):`, err);
+      failed.push("email");
+    }
+  }
+
+  if (channels.includes("whatsapp") && t.phone && whatsappEnabled()) {
+    if (waUp === false) {
+      console.error(
+        `WhatsApp desconectado — cobrança de ${t.clientName} fica pendente de reenvio.`,
+      );
+      failed.push("whatsapp");
+    } else {
+      try {
+        const message = await renderInvoiceWhatsApp(data);
+        await sendWhatsApp({ phone: t.phone, message });
+      } catch (err) {
+        console.error(`Falha ao enviar WhatsApp de cobrança (${t.clientName}):`, err);
+        failed.push("whatsapp");
+      }
+    }
+  }
+
+  return failed;
+}
 
 export function advanceDueDate(from: Date, cycle: BillingCycle): Date {
   if (cycle === "YEARLY") {
@@ -30,7 +99,10 @@ export function withDueDay(date: Date, dueDay: number): Date {
  * (dentro de `horizonDays` à frente). Idempotente: não duplica fatura
  * de uma assinatura que já tem cobrança em aberto para o mesmo vencimento.
  */
-export async function generateDueInvoices(horizonDays = 0) {
+export async function generateDueInvoices(
+  horizonDays = 0,
+  waUp: boolean | null = null,
+) {
   const horizon = new Date();
   horizon.setDate(horizon.getDate() + horizonDays);
 
@@ -95,36 +167,26 @@ export async function generateDueInvoices(horizonDays = 0) {
       console.error("Falha ao gerar cobrança no gateway:", err);
     }
 
-    // Envia e-mail de cobrança (se o cliente tiver e-mail e o Resend estiver ligado).
-    if (sub.client.email) {
-      try {
-        const { subject, html } = await renderInvoiceEmail({
-          clientName: sub.client.name,
-          description: `Mensalidade ${sub.product.name}`,
-          amount: sub.amount,
-          dueDate,
-          paymentLink,
-        });
-        await sendEmail({ to: sub.client.email, subject, html });
-      } catch (err) {
-        console.error("Falha ao enviar e-mail de cobrança:", err);
-      }
-    }
-
-    // Envia WhatsApp de cobrança (se o cliente tiver telefone e a Evolution estiver ligada).
-    if (sub.client.phone) {
-      try {
-        const message = await renderInvoiceWhatsApp({
-          clientName: sub.client.name,
-          description: `Mensalidade ${sub.product.name}`,
-          amount: sub.amount,
-          dueDate,
-          paymentLink,
-        });
-        await sendWhatsApp({ phone: sub.client.phone, message });
-      } catch (err) {
-        console.error("Falha ao enviar WhatsApp de cobrança:", err);
-      }
+    // Envia a cobrança por e-mail e WhatsApp. O que falhar fica em
+    // `pendingChannels` e é reenviado por retryPendingNotifications().
+    const failed = await deliver(
+      {
+        clientName: sub.client.name,
+        email: sub.client.email,
+        phone: sub.client.phone,
+        description: `Mensalidade ${sub.product.name}`,
+        amount: sub.amount,
+        dueDate,
+        paymentLink,
+      },
+      ALL_CHANNELS,
+      waUp,
+    );
+    if (failed.length > 0) {
+      await prisma.invoice.update({
+        where: { id: invoice.id },
+        data: { pendingChannels: failed },
+      });
     }
 
     await prisma.subscription.update({
@@ -142,8 +204,9 @@ export async function generateDueInvoices(horizonDays = 0) {
  * Envia lembrete (e-mail + WhatsApp) no dia do vencimento das faturas
  * ainda pendentes. Idempotente: marca `dueReminderSentAt` para não
  * reenviar caso o motor seja rodado mais de uma vez no mesmo dia.
+ * Canais que falharem ficam em `pendingChannels` para reenvio.
  */
-export async function sendDueDateReminders() {
+export async function sendDueDateReminders(waUp: boolean | null = null) {
   const startOfDay = new Date();
   startOfDay.setHours(0, 0, 0, 0);
   const endOfDay = new Date(startOfDay);
@@ -161,45 +224,124 @@ export async function sendDueDateReminders() {
   const notified: string[] = [];
 
   for (const invoice of invoices) {
-    if (invoice.client.email) {
-      try {
-        const { subject, html } = await renderInvoiceEmail({
-          clientName: invoice.client.name,
-          description: invoice.description,
-          amount: invoice.amount,
-          dueDate: invoice.dueDate,
-          paymentLink: invoice.paymentLink,
-        });
-        await sendEmail({ to: invoice.client.email, subject, html });
-      } catch (err) {
-        console.error("Falha ao enviar lembrete de vencimento por e-mail:", err);
-      }
-    }
-
-    if (invoice.client.phone) {
-      try {
-        const message = await renderInvoiceWhatsApp({
-          clientName: invoice.client.name,
-          description: invoice.description,
-          amount: invoice.amount,
-          dueDate: invoice.dueDate,
-          paymentLink: invoice.paymentLink,
-        });
-        await sendWhatsApp({ phone: invoice.client.phone, message });
-      } catch (err) {
-        console.error("Falha ao enviar lembrete de vencimento por WhatsApp:", err);
-      }
-    }
+    // O lembrete tenta todos os canais, então também cobre qualquer canal que
+    // estava pendente da criação da fatura: o que falhar agora é o que sobra.
+    const failed = await deliver(
+      {
+        clientName: invoice.client.name,
+        email: invoice.client.email,
+        phone: invoice.client.phone,
+        description: invoice.description,
+        amount: invoice.amount,
+        dueDate: invoice.dueDate,
+        paymentLink: invoice.paymentLink,
+      },
+      ALL_CHANNELS,
+      waUp,
+    );
 
     await prisma.invoice.update({
       where: { id: invoice.id },
-      data: { dueReminderSentAt: new Date() },
+      data: { dueReminderSentAt: new Date(), pendingChannels: failed },
     });
 
-    notified.push(invoice.id);
+    if (failed.length === 0) notified.push(invoice.id);
   }
 
   return notified;
+}
+
+/**
+ * Reenvia as cobranças cujo envio falhou antes (campo `pendingChannels`),
+ * só pelos canais que falharam. Faturas que vencem hoje e ainda não tiveram
+ * lembrete ficam para sendDueDateReminders(), para não mandar duas mensagens.
+ */
+export async function retryPendingNotifications(waUp: boolean | null = null) {
+  const startOfDay = new Date();
+  startOfDay.setHours(0, 0, 0, 0);
+  const endOfDay = new Date(startOfDay);
+  endOfDay.setDate(endOfDay.getDate() + 1);
+
+  const invoices = await prisma.invoice.findMany({
+    where: {
+      status: { in: ["PENDING", "OVERDUE"] },
+      pendingChannels: { isEmpty: false },
+      NOT: {
+        status: "PENDING",
+        dueDate: { gte: startOfDay, lt: endOfDay },
+        dueReminderSentAt: null,
+      },
+    },
+    include: { client: true },
+  });
+
+  const resent: string[] = [];
+  let stillPending = 0;
+
+  for (const invoice of invoices) {
+    const failed = await deliver(
+      {
+        clientName: invoice.client.name,
+        email: invoice.client.email,
+        phone: invoice.client.phone,
+        description: invoice.description,
+        amount: invoice.amount,
+        dueDate: invoice.dueDate,
+        paymentLink: invoice.paymentLink,
+      },
+      invoice.pendingChannels,
+      waUp,
+    );
+    await prisma.invoice.update({
+      where: { id: invoice.id },
+      data: { pendingChannels: failed },
+    });
+    if (failed.length === 0) resent.push(invoice.id);
+    else stillPending++;
+  }
+
+  return { resent, stillPending };
+}
+
+/** Marca um canal como entregue (ex.: reenvio manual pela tela de cobranças). */
+export async function clearPendingChannel(invoiceId: string, channel: Channel) {
+  const inv = await prisma.invoice.findUnique({
+    where: { id: invoiceId },
+    select: { pendingChannels: true },
+  });
+  if (!inv || !inv.pendingChannels.includes(channel)) return;
+  await prisma.invoice.update({
+    where: { id: invoiceId },
+    data: { pendingChannels: inv.pendingChannels.filter((c) => c !== channel) },
+  });
+}
+
+/**
+ * Roda o motor completo (cron diário e botão "rodar cobrança").
+ * Checa a sessão do WhatsApp uma vez: se caiu, nem tenta enviar e deixa
+ * tudo marcado para reenvio quando reconectar.
+ */
+export async function runBillingEngine() {
+  const waUp = await whatsappConnected();
+  if (waUp === false) {
+    console.error(
+      "WhatsApp DESCONECTADO na Evolution — reconecte a instância (QR Code). Cobranças ficarão pendentes de reenvio.",
+    );
+  }
+
+  const retry = await retryPendingNotifications(waUp);
+  const created = await generateDueInvoices(3, waUp); // 3 dias de antecedência
+  const reminded = await sendDueDateReminders(waUp); // lembrete no dia do vencimento
+  const overdue = await markOverdueInvoices();
+
+  return {
+    whatsappConnected: waUp,
+    pendingNotificationsResent: retry.resent.length,
+    pendingNotificationsStillFailing: retry.stillPending,
+    invoicesCreated: created.length,
+    dueDateRemindersSent: reminded.length,
+    invoicesMarkedOverdue: overdue,
+  };
 }
 
 /** Marca como OVERDUE as faturas PENDING que já passaram do vencimento. */

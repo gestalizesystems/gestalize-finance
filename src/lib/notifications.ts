@@ -3,20 +3,59 @@
 
 import { prisma } from "./prisma";
 import { toNumber } from "./utils";
+import { whatsappConnected } from "./whatsapp";
 
-export type NotificationType = "payment" | "subscription" | "invoice" | "overdue";
+export type NotificationType = "payment" | "subscription" | "invoice" | "overdue" | "alert";
 
 export type NotificationItem = {
   id: string;
   type: NotificationType;
   title: string;
-  client: string;
-  amount: number;
+  client: string; // nos alertas, é o texto de detalhe
+  amount: number | null;
   at: Date;
 };
 
+/** Alertas de problemas no envio de cobranças (sempre no topo do sino). */
+async function getDeliveryAlerts(): Promise<NotificationItem[]> {
+  const [waUp, pendingCount] = await Promise.all([
+    whatsappConnected(),
+    prisma.invoice.count({
+      where: {
+        status: { in: ["PENDING", "OVERDUE"] },
+        pendingChannels: { isEmpty: false },
+      },
+    }),
+  ]);
+
+  const now = new Date();
+  const alerts: NotificationItem[] = [];
+  if (waUp === false) {
+    alerts.push({
+      id: "alert-wa-disconnected",
+      type: "alert",
+      title: "WhatsApp desconectado",
+      client: "Reconecte a instância na Evolution (QR Code)",
+      amount: null,
+      at: now,
+    });
+  }
+  if (pendingCount > 0) {
+    alerts.push({
+      id: "alert-pending-delivery",
+      type: "alert",
+      title: `${pendingCount} cobrança${pendingCount > 1 ? "s" : ""} não enviada${pendingCount > 1 ? "s" : ""}`,
+      client: "Serão reenviadas automaticamente no próximo cron",
+      amount: null,
+      at: now,
+    });
+  }
+  return alerts;
+}
+
 export async function getNotifications(limit = 12): Promise<NotificationItem[]> {
-  const [payments, invoices, overdue] = await Promise.all([
+  const [alerts, payments, invoices, overdue] = await Promise.all([
+    getDeliveryAlerts(),
     prisma.payment.findMany({
       orderBy: { paidAt: "desc" },
       take: 8,
@@ -71,5 +110,5 @@ export async function getNotifications(limit = 12): Promise<NotificationItem[]> 
   }
 
   items.sort((a, b) => b.at.getTime() - a.at.getTime());
-  return items.slice(0, limit);
+  return [...alerts, ...items].slice(0, limit);
 }

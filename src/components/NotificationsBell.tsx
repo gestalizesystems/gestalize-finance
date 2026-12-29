@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect } from "react";
 import Link from "next/link";
-import { Bell, CheckCircle2, RefreshCw, FileText, AlertTriangle } from "lucide-react";
+import { Bell, CheckCircle2, RefreshCw, FileText, AlertTriangle, WifiOff } from "lucide-react";
 import { formatCurrency } from "@/lib/utils";
 import type { NotificationItem, NotificationType } from "@/lib/notifications";
 
@@ -11,6 +11,7 @@ const META: Record<NotificationType, { Icon: typeof Bell; cls: string }> = {
   subscription: { Icon: RefreshCw, cls: "bg-brand/15 text-brand-400" },
   invoice: { Icon: FileText, cls: "bg-brand/15 text-brand-400" },
   overdue: { Icon: AlertTriangle, cls: "bg-negative/15 text-negative" },
+  alert: { Icon: WifiOff, cls: "bg-negative/15 text-negative" },
 };
 
 function timeAgo(value: Date | string): string {
@@ -108,10 +109,14 @@ export function NotificationsBell({
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-medium text-white">{it.title}</p>
                       <p className="truncate text-xs text-slate-400">
-                        {it.client} · {formatCurrency(it.amount)}
+                        {it.amount === null
+                          ? it.client
+                          : `${it.client} · ${formatCurrency(it.amount)}`}
                       </p>
                     </div>
-                    <span className="shrink-0 text-[11px] text-slate-500">{timeAgo(it.at)}</span>
+                    {it.type !== "alert" && (
+                      <span className="shrink-0 text-[11px] text-slate-500">{timeAgo(it.at)}</span>
+                    )}
                   </div>
                 );
               })

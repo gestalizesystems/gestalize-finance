@@ -1,9 +1,5 @@
 import { NextResponse } from "next/server";
-import {
-  generateDueInvoices,
-  sendDueDateReminders,
-  markOverdueInvoices,
-} from "@/lib/billing";
+import { runBillingEngine } from "@/lib/billing";
 
 // Nunca pré-renderizar no build: senão o motor de cobrança roda durante o
 // `next build` (contra o banco de produção) e a resposta fica congelada.
@@ -21,15 +17,11 @@ export async function GET(req: Request) {
     }
   }
 
-  const created = await generateDueInvoices(3);
-  const reminded = await sendDueDateReminders();
-  const overdue = await markOverdueInvoices();
+  const result = await runBillingEngine();
 
   return NextResponse.json({
     ok: true,
-    invoicesCreated: created.length,
-    dueDateRemindersSent: reminded.length,
-    invoicesMarkedOverdue: overdue,
+    ...result,
     ranAt: new Date().toISOString(),
   });
 }
